@@ -1,292 +1,111 @@
-# QuickPay API
+# QuickPay API Reference
 
 Base URL (local): `http://localhost:3000/api`
 
-## Authentication modes
+## Authentication
 
-### 1) Merchant API key auth
-
-Used by payment-intent endpoints.
-
-Header:
+Merchant API endpoints require a raw API key (stored server-side as SHA-256 hash):
 
 ```http
-X-API-Key: <merchant_api_key>
+X-API-Key: qp_test_demo_key_quickpay_2026
 ```
 
-### 2) Session auth (NextAuth)
+Every authenticated response includes rate-limit headers:
+- `X-RateLimit-Limit`
+- `X-RateLimit-Remaining`
+- `X-RateLimit-Reset`
 
-Used by user wallet/status endpoints. Requires logged-in user session cookie.
+## Idempotency
 
-## Standard error format
+Supported on `POST /payment-intents`, `POST /payment-intents/:id/confirm`, and `POST /payment-intents/:id/refund`:
 
-Most endpoints use:
-
-```json
-{
-  "error": {
-    "code": "validation_error",
-    "message": "Request validation failed",
-    "details": {}
-  }
-}
+```http
+Idempotency-Key: order_4081_attempt_01
 ```
 
-Common error codes:
+- Must be 16–64 chars matching `[a-zA-Z0-9_-]`.
+- Exact retry (same key + canonical JSON hash) returns the cached response with `Idempotency-Replayed: true`.
+- Reusing a key with a different body returns `409 Conflict` (`idempotency_key_in_use`).
 
-- `invalid_api_key`
-- `unauthorized`
-- `invalid_idempotency_key`
-- `idempotency_key_in_use`
-- `resource_not_found`
-- `validation_error`
-- `payment_failed`
-- `insufficient_funds`
-- `invalid_payment_status`
-- `internal_error`
+## Payment Intents
 
-## Merchant payment-intent endpoints
-
-### Create payment intent
-
+### Create
 `POST /payment-intents`
 
-Auth: `X-API-Key`
-
-Optional header:
-
-```http
-Idempotency-Key: <uuid-v4>
-```
-
-Body:
-
 ```json
 {
-  "amount": 10000,
+  "amount": 50000,
   "currency": "INR",
-  "metadata": {
-    "orderId": "ORDER_1001"
-  }
+  "description": "Order #1024",
+  "metadata": { "orderId": "ORD-1024" }
 }
 ```
 
-Notes:
+### List
+`GET /payment-intents?status=succeeded&limit=20&starting_after=<id>`
 
-- `amount` is integer paise.
-- minimum amount is 100 paise.
-- only `INR` is supported.
-- with repeated idempotency key, API returns previous payment.
-
-### List payment intents
-
-`GET /payment-intents`
-
-Auth: `X-API-Key`
-
-Query params:
-
-- `status`: `created | processing | succeeded | failed | canceled | refunded`
-- `limit`: `1..100` (default `10`)
-- `starting_after`: cursor id
-- `created_gte`: ISO date string
-- `created_lte`: ISO date string
-
-Response shape:
-
-```json
-{
-  "data": [],
-  "hasMore": false
-}
-```
-
-### Get payment intent
-
+### Get Detail (events + ledger journals + webhook deliveries)
 `GET /payment-intents/:id`
 
-Auth: `X-API-Key`
-
-### Confirm payment intent
-
+### Confirm (`created -> processing`)
 `POST /payment-intents/:id/confirm`
 
-Auth: `X-API-Key`
-
-Body:
-
 ```json
 {
-  "paymentMethod": "card"
+  "paymentMethod": "card",
+  "testOutcome": "succeed"
 }
 ```
 
-Allowed payment methods:
+Allowed `paymentMethod`: `card | upi | netbanking`.
+Allowed `testOutcome`: `succeed | insufficient_funds | card_declined | bank_timeout`.
 
-- `card`
-- `upi`
-- `netbanking`
-
-Behavior:
-
-- valid state transition is `created -> processing`
-- API triggers bank simulator async flow and webhook callback
-
-### Cancel payment intent
-
+### Cancel (`created -> canceled`)
 `POST /payment-intents/:id/cancel`
 
-Auth: `X-API-Key`
-
-Behavior:
-
-- valid state transition is `created -> canceled`
-
-### Refund payment intent
-
+### Refund (`succeeded -> refunded`, posts reversing ledger entries)
 `POST /payment-intents/:id/refund`
 
-Auth: `X-API-Key`
+## Ledger Reconciliation
 
-Behavior:
+`GET /reconcile` (Auth: `X-API-Key`)
 
-- valid state transition is `succeeded -> refunded`
-- debits user wallet balance in transaction scope
+Returns:
+- `balanced`: `boolean`
+- `checkedJournals`: `number`
+- `totalDebits` / `totalCredits`
+- `accountingEquation`: `{ assets, liabilitiesPlusRevenue, balanced }`
+- `accounts`: cached vs recomputed balances
+- `discrepancies`: `string[]`
 
-## User/session endpoints
+## Webhooks
 
-### Current session user
-
-`GET /user`
-
-Auth: NextAuth session.
-
-### Payment status for logged-in user
-
-`GET /user/payment-status/:id`
-
-Auth: NextAuth session.
-
-Behavior:
-
-- returns 403 if payment does not belong to session user.
-
-### Wallet summary
-
-`GET /wallet`
-
-Auth: NextAuth session.
-
-Response shape:
-
-```json
-{
-  "balance": 0,
-  "recentTransactions": []
-}
-```
-
-### Wallet transaction history
-
-`GET /wallet/transactions`
-
-Auth: NextAuth session.
-
-Query params:
-
-- `type`: `credit | debit | p2p_sent | p2p_received`
-- `limit`: `1..100` (default `20`)
-- `starting_after`: cursor id
-
-Response shape:
-
-```json
-{
-  "data": [],
-  "hasMore": false
-}
-```
-
-## Webhook endpoint
-
-### Bank webhook receiver
-
+### Inbound Bank Callback
 `POST /webhooks/bank`
+- Requires valid `X-Bank-Signature: t=<unix_sec>,v1=<hmac_sha256>` header verified with constant-time comparison and 5-minute replay tolerance.
+- Deduplicated via `InboundWebhookEvent.eventId`.
 
-Used internally by bank-simulator service callback.
+### Outbound Merchant Sink (Sandbox)
+`POST /sandbox/webhook-sink`
+- Built-in receiver verifying `X-QuickPay-Signature` against the merchant's `webhookSecret`.
 
-Success payload:
-
-```json
-{
-  "paymentIntentId": "pi_xxx",
-  "status": "succeeded",
-  "processedAt": "2026-02-05T10:00:00.000Z",
-  "bankReference": "BANK-ABC123"
-}
-```
-
-Failure payload:
-
-```json
-{
-  "paymentIntentId": "pi_xxx",
-  "status": "failed",
-  "processedAt": "2026-02-05T10:00:00.000Z",
-  "failureReason": "Insufficient funds"
-}
-```
-
-## Simulator and health endpoints
-
-### App health
-
-`GET /health`
-
-### Bank simulator info
-
-`GET /bank-simulator`
-
-### Bank simulator health
-
-`GET /bank-simulator/health`
-
-### Bank simulator process (internal)
-
-`POST /bank-simulator/process`
-
-Body:
-
-```json
-{
-  "paymentIntentId": "pi_xxx",
-  "amount": 10000,
-  "method": "card",
-  "callbackUrl": "http://localhost:3000/api/webhooks/bank"
-}
-```
-
-Notes:
-
-- callback URL is validated for SSRF protections.
-- in production, callback URL allowlist is controlled by `ALLOWED_CALLBACK_DOMAINS`.
-
-## Quick curl examples
-
-Create payment intent:
+## Quick `curl` Walkthrough
 
 ```bash
+# 1. Create
 curl -X POST http://localhost:3000/api/payment-intents \
-  -H "X-API-Key: test_api_key_123456789" \
+  -H "X-API-Key: qp_test_demo_key_quickpay_2026" \
+  -H "Idempotency-Key: idem_walkthrough_001" \
   -H "Content-Type: application/json" \
-  -d '{"amount":10000,"currency":"INR"}'
-```
+  -d '{"amount":50000,"currency":"INR","description":"CLI test"}'
 
-Confirm payment intent:
-
-```bash
-curl -X POST http://localhost:3000/api/payment-intents/<payment_intent_id>/confirm \
-  -H "X-API-Key: test_api_key_123456789" \
+# 2. Confirm (succeed)
+curl -X POST http://localhost:3000/api/payment-intents/<id>/confirm \
+  -H "X-API-Key: qp_test_demo_key_quickpay_2026" \
   -H "Content-Type: application/json" \
-  -d '{"paymentMethod":"card"}'
+  -d '{"paymentMethod":"card","testOutcome":"succeed"}'
+
+# 3. Verify ledger invariant
+curl http://localhost:3000/api/reconcile \
+  -H "X-API-Key: qp_test_demo_key_quickpay_2026"
 ```

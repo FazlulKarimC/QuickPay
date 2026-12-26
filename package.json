@@ -6,6 +6,7 @@
     "dev": "turbo dev",
     "lint": "turbo lint",
     "format": "prettier --write \"**/*.{ts,tsx,md}\"",
+    "test": "npm test --workspace=quickpay-app",
     "postinstall": "npm run generate --workspace=@repo/db"
   },
   "devDependencies": {

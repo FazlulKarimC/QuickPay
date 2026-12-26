@@ -1,86 +1,117 @@
 /**
- * Idempotency Key Handling
- * Prevents duplicate payment creation by tracking idempotency keys
+ * Stripe-Grade Idempotency Handling
+ * Stores (merchantId, key, endpoint) with canonical request payload hash and cached response.
  */
 
 import db from '@repo/db/client';
-import type { PaymentIntent } from '@repo/db/client';
+import { Prisma } from '@repo/db/client';
+import { Errors } from './api-error';
+import { hashRequestPayload } from './crypto';
 
-// UUID v4 regex pattern for validation
-const UUID_V4_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const IDEMPOTENCY_KEY_REGEX = /^[a-zA-Z0-9_-]{16,64}$/;
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-export interface IdempotencyResult {
-    exists: boolean;
-    paymentIntent?: PaymentIntent;
-}
-
-/**
- * Parse idempotency key from request headers
- * @returns The idempotency key or null if not provided
- */
 export function parseIdempotencyKey(request: Request): string | null {
     const key = request.headers.get('Idempotency-Key');
     return key?.trim() || null;
 }
 
-/**
- * Validate that a string is a valid UUID v4
- */
-export function isValidUUID(key: string): boolean {
-    return UUID_V4_REGEX.test(key);
+export function isValidIdempotencyKey(key: string): boolean {
+    return IDEMPOTENCY_KEY_REGEX.test(key);
 }
 
 /**
- * Check if a payment intent with the given idempotency key already exists
- * @returns Object indicating if the key exists and the existing payment intent if found
+ * Execute an API mutation with idempotency protection.
+ * - No key header: runs `execute()` directly.
+ * - Existing key + matching payload hash: returns cached response with `Idempotency-Replayed: true`.
+ * - Existing key + mismatched payload hash: throws 409 `idempotency_key_in_use`.
+ * - New key: runs `execute()`, persists result, and returns response.
  */
-export async function checkIdempotency(
-    idempotencyKey: string,
-    merchantId: number
-): Promise<IdempotencyResult> {
-    try {
-        const existingPaymentIntent = await db.paymentIntent.findFirst({
-            where: {
-                idempotencyKey,
-                merchantId,
-            },
-        });
+export async function handleIdempotentRequest<T>(
+    request: Request,
+    merchantId: number,
+    endpoint: string,
+    payload: unknown,
+    execute: () => Promise<{ statusCode: number; body: T }>
+): Promise<Response> {
+    const key = parseIdempotencyKey(request);
 
-        if (existingPaymentIntent) {
-            return {
-                exists: true,
-                paymentIntent: existingPaymentIntent,
-            };
+    if (!key) {
+        const result = await execute();
+        return Response.json(result.body, { status: result.statusCode });
+    }
+
+    if (!isValidIdempotencyKey(key)) {
+        throw Errors.invalidIdempotencyKey();
+    }
+
+    const requestHash = hashRequestPayload(payload);
+
+    const existing = await db.idempotencyKey.findUnique({
+        where: {
+            merchantId_key_endpoint: {
+                merchantId,
+                key,
+                endpoint,
+            },
+        },
+    });
+
+    if (existing) {
+        if (existing.requestHash !== requestHash) {
+            const existingBody = existing.responseBody as { id?: string } | null;
+            throw Errors.idempotencyKeyInUse(existingBody?.id ?? key);
         }
 
-        return { exists: false };
-    } catch (error) {
-        console.error('Idempotency check failed:', error);
-        // On error, assume no existing key (will fail on insert if duplicate)
-        return { exists: false };
-    }
-}
-
-/**
- * Response helper to return cached payment intent
- * When an idempotent request is repeated, return the original response
- */
-export function createIdempotentResponse(paymentIntent: PaymentIntent): Response {
-    return Response.json(
-        {
-            id: paymentIntent.id,
-            clientSecret: paymentIntent.clientSecret,
-            amount: paymentIntent.amount,
-            currency: paymentIntent.currency,
-            status: paymentIntent.status,
-            createdAt: paymentIntent.createdAt.toISOString(),
-            cached: true, // Indicate this is a cached response
-        },
-        {
-            status: 200,
+        return Response.json(existing.responseBody, {
+            status: existing.statusCode,
             headers: {
                 'Idempotency-Replayed': 'true',
             },
+        });
+    }
+
+    const result = await execute();
+
+    try {
+        await db.idempotencyKey.create({
+            data: {
+                merchantId,
+                key,
+                endpoint,
+                requestHash,
+                statusCode: result.statusCode,
+                responseBody: result.body as Prisma.InputJsonValue,
+                expiresAt: new Date(Date.now() + IDEMPOTENCY_TTL_MS),
+            },
+        });
+    } catch (err) {
+        // Race condition: another concurrent request stored the same key first.
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+            const winner = await db.idempotencyKey.findUnique({
+                where: {
+                    merchantId_key_endpoint: {
+                        merchantId,
+                        key,
+                        endpoint,
+                    },
+                },
+            });
+            if (winner) {
+                if (winner.requestHash !== requestHash) {
+                    const winnerBody = winner.responseBody as { id?: string } | null;
+                    throw Errors.idempotencyKeyInUse(winnerBody?.id ?? key);
+                }
+                return Response.json(winner.responseBody, {
+                    status: winner.statusCode,
+                    headers: {
+                        'Idempotency-Replayed': 'true',
+                    },
+                });
+            }
         }
-    );
+        throw err;
+    }
+
+    return Response.json(result.body, { status: result.statusCode });
 }

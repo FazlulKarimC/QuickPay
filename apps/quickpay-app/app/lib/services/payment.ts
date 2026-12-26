@@ -1,525 +1,842 @@
 /**
  * Payment Service
- * Core business logic for payment intent operations
+ * Core PaymentIntent lifecycle with strict atomic state transitions,
+ * HMAC-signed bank webhooks, double-entry ledger postings, and merchant webhook dispatch.
  */
 
 import db from '@repo/db/client';
-import { PaymentStatus, PaymentMethod } from '@repo/db/client';
-import type { PaymentIntent } from '@repo/db/client';
+import { Prisma } from '@repo/db/client';
+import type { PaymentIntent, PaymentMethod, PaymentStatus } from '@repo/db/client';
 import { Errors } from '../api-error';
-import type { CreatePaymentIntentInput, ListPaymentIntentsQuery } from '../validations/payment';
+import {
+    generateClientSecret,
+    generatePaymentIntentId,
+    getBankWebhookSecret,
+    verifyWebhookSignature,
+} from '../crypto';
+import { formatCustomerRef, resolveTestOutcome } from '../state-machine';
+import type {
+    ConfirmPaymentInput,
+    CreatePaymentIntentInput,
+    ListPaymentIntentsQuery,
+} from '../validations/payment';
+import { computePlatformFee, postPaymentRefund, postPaymentSettlement } from './ledger';
+import { dispatchMerchantWebhook } from './webhooks';
 
-// Define TransactionClient type using typeof to avoid Prisma namespace issues on Vercel
 type TransactionClient = Parameters<Parameters<typeof db.$transaction>[0]>[0];
 
-// Re-export types for convenience
-export type { PaymentIntent };
+const BANK_SIMULATOR_TIMEOUT_MS = 8000;
 
-// Timeout for bank simulator requests (in ms)
-const BANK_SIMULATOR_TIMEOUT_MS = 10000;
-
-/**
- * Response format for payment intents (excludes sensitive data)
- */
 export interface PaymentIntentResponse {
     id: string;
     amount: number;
+    feeAmount: number;
     currency: string;
     status: PaymentStatus;
     clientSecret: string;
     paymentMethod: PaymentMethod | null;
+    testOutcome: string | null;
+    customerRef: string | null;
+    description: string | null;
     metadata: Record<string, unknown> | null;
     failureReason: string | null;
     bankReference: string | null;
     createdAt: string;
     updatedAt: string;
+    confirmedAt: string | null;
     processedAt: string | null;
+    refundedAt: string | null;
+    canceledAt: string | null;
 }
 
-/**
- * Public checkout response (excludes clientSecret for security)
- */
-export interface PublicPaymentIntentResponse {
+export interface PaymentEventDTO {
+    id: string;
+    type: string;
+    actor: string;
+    detail: string | null;
+    createdAt: string;
+}
+
+export interface LedgerEntryDTO {
+    id: string;
+    accountCode: string;
+    accountName: string;
+    accountType: string;
+    direction: 'debit' | 'credit';
+    amount: number;
+    createdAt: string;
+}
+
+export interface LedgerJournalDTO {
+    id: string;
+    type: 'payment_settlement' | 'payment_refund';
+    description: string;
+    createdAt: string;
+    entries: LedgerEntryDTO[];
+}
+
+export interface WebhookDeliveryDTO {
+    id: string;
+    eventType: string;
+    targetUrl: string;
+    signature: string;
+    requestPayload: unknown;
+    responseStatus: number | null;
+    responseBody: string | null;
+    latencyMs: number | null;
+    attempt: number;
+    delivered: boolean;
+    createdAt: string;
+}
+
+export interface PaymentIntentDetailResponse extends PaymentIntentResponse {
+    events: PaymentEventDTO[];
+    journals: LedgerJournalDTO[];
+    webhookDeliveries: WebhookDeliveryDTO[];
+}
+
+export interface PublicCheckoutIntent {
     id: string;
     amount: number;
     currency: string;
     status: PaymentStatus;
     paymentMethod: PaymentMethod | null;
-    metadata: Record<string, unknown> | null;
+    customerRef: string | null;
+    description: string | null;
     failureReason: string | null;
+    bankReference: string | null;
     createdAt: string;
-    merchant: {
-        name: string;
-        logo: string | null;
-    };
+    confirmedAt: string | null;
+    processedAt: string | null;
+    merchantName: string;
+    events: PaymentEventDTO[];
 }
 
-/**
- * Transform database model to API response
- */
 function toResponse(pi: PaymentIntent): PaymentIntentResponse {
     return {
         id: pi.id,
         amount: pi.amount,
+        feeAmount: pi.feeAmount,
         currency: pi.currency,
         status: pi.status,
         clientSecret: pi.clientSecret,
         paymentMethod: pi.paymentMethod,
-        metadata: pi.metadata as Record<string, unknown> | null,
+        testOutcome: pi.testOutcome,
+        customerRef: pi.customerRef,
+        description: pi.description,
+        metadata: (pi.metadata as Record<string, unknown> | null) ?? null,
         failureReason: pi.failureReason,
         bankReference: pi.bankReference,
         createdAt: pi.createdAt.toISOString(),
         updatedAt: pi.updatedAt.toISOString(),
+        confirmedAt: pi.confirmedAt?.toISOString() ?? null,
         processedAt: pi.processedAt?.toISOString() ?? null,
+        refundedAt: pi.refundedAt?.toISOString() ?? null,
+        canceledAt: pi.canceledAt?.toISOString() ?? null,
     };
 }
 
+function webhookPayloadData(pi: PaymentIntent): Record<string, unknown> {
+    return {
+        id: pi.id,
+        amount: pi.amount,
+        feeAmount: pi.feeAmount,
+        currency: pi.currency,
+        status: pi.status,
+        paymentMethod: pi.paymentMethod,
+        description: pi.description,
+        bankReference: pi.bankReference,
+        failureReason: pi.failureReason,
+        metadata: pi.metadata,
+    };
+}
+
+function formatInr(paise: number): string {
+    return `INR ${(paise / 100).toFixed(2)}`;
+}
+
 /**
- * Create a new payment intent with idempotency support
- * If idempotencyKey is provided and a matching record exists, returns existing record
+ * Create a new PaymentIntent in `created` status and record its initial event.
  */
 export async function createPaymentIntent(
     merchantId: number,
     data: CreatePaymentIntentInput,
-    idempotencyKey?: string
+    actor: 'merchant_api' | 'console' = 'merchant_api'
 ): Promise<PaymentIntentResponse> {
-    // Check for existing payment intent with same idempotency key
-    if (idempotencyKey) {
-        const existing = await db.paymentIntent.findFirst({
-            where: { merchantId, idempotencyKey },
-        });
-        if (existing) {
-            return toResponse(existing);
-        }
-    }
+    const id = generatePaymentIntentId();
+    const clientSecret = generateClientSecret();
 
-    try {
-        const paymentIntent = await db.paymentIntent.create({
+    const pi = await db.$transaction(async (tx: TransactionClient) => {
+        const created = await tx.paymentIntent.create({
             data: {
-                amount: data.amount,
-                currency: data.currency || 'INR',
-                metadata: (data.metadata ?? {}) as object,
+                id,
                 merchantId,
-                idempotencyKey,
+                amount: data.amount,
+                feeAmount: 0,
+                currency: data.currency || 'INR',
                 status: 'created',
+                clientSecret,
+                description: data.description ?? null,
+                metadata: (data.metadata ?? {}) as Prisma.InputJsonValue,
             },
         });
 
-        return toResponse(paymentIntent);
-    } catch (error) {
-        // Handle unique constraint violation (race condition on idempotency key)
-        if (
-            error instanceof Error &&
-            error.message.includes('Unique constraint')
-        ) {
-            const existing = await db.paymentIntent.findFirst({
-                where: { merchantId, idempotencyKey },
-            });
-            if (existing) {
-                return toResponse(existing);
-            }
-        }
-        throw error;
-    }
+        await tx.paymentEvent.create({
+            data: {
+                paymentIntentId: created.id,
+                type: 'intent.created',
+                actor,
+                detail: `Created for ${formatInr(created.amount)}`,
+            },
+        });
+
+        return created;
+    });
+
+    return toResponse(pi);
 }
 
 /**
- * Get a single payment intent by ID (authenticated - for merchant dashboard)
+ * Fetch a single PaymentIntent for a merchant.
  */
 export async function getPaymentIntent(
     id: string,
     merchantId: number
 ): Promise<PaymentIntentResponse> {
-    const paymentIntent = await db.paymentIntent.findFirst({
-        where: {
-            id,
-            merchantId,
-        },
+    const pi = await db.paymentIntent.findFirst({
+        where: { id, merchantId },
     });
-
-    if (!paymentIntent) {
+    if (!pi) {
         throw Errors.notFound('Payment intent');
     }
-
-    return toResponse(paymentIntent);
+    return toResponse(pi);
 }
 
 /**
- * Get a single payment intent by clientSecret (for public checkout)
- * Requires clientSecret for authorization - prevents enumeration attacks
+ * Fetch full inspectable PaymentIntent detail including timeline events,
+ * double-entry ledger journals, and outbound webhook deliveries.
  */
-export async function getPaymentIntentBySecret(
-    clientSecret: string
-): Promise<PublicPaymentIntentResponse> {
-    const paymentIntent = await db.paymentIntent.findFirst({
-        where: { clientSecret },
-        include: { merchant: true },
+export async function getPaymentIntentDetail(
+    id: string,
+    merchantId: number
+): Promise<PaymentIntentDetailResponse> {
+    const pi = await db.paymentIntent.findFirst({
+        where: { id, merchantId },
+        include: {
+            events: {
+                orderBy: { createdAt: 'asc' },
+            },
+            journals: {
+                orderBy: { createdAt: 'asc' },
+                include: {
+                    entries: {
+                        include: { account: true },
+                    },
+                },
+            },
+            webhookDeliveries: {
+                orderBy: { createdAt: 'desc' },
+            },
+        },
     });
 
-    if (!paymentIntent) {
+    if (!pi) {
         throw Errors.notFound('Payment intent');
     }
 
     return {
-        id: paymentIntent.id,
-        amount: paymentIntent.amount,
-        currency: paymentIntent.currency,
-        status: paymentIntent.status,
-        paymentMethod: paymentIntent.paymentMethod,
-        metadata: paymentIntent.metadata as Record<string, unknown> | null,
-        failureReason: paymentIntent.failureReason,
-        createdAt: paymentIntent.createdAt.toISOString(),
-        merchant: {
-            name: paymentIntent.merchant.name ?? 'Unknown Merchant',
-            logo: null, // DB doesn't have logo yet
-        },
+        ...toResponse(pi),
+        events: pi.events.map((e) => ({
+            id: e.id,
+            type: e.type,
+            actor: e.actor,
+            detail: e.detail,
+            createdAt: e.createdAt.toISOString(),
+        })),
+        journals: pi.journals.map((j) => ({
+            id: j.id,
+            type: j.type,
+            description: j.description,
+            createdAt: j.createdAt.toISOString(),
+            entries: j.entries.map((entry) => ({
+                id: entry.id,
+                accountCode: entry.account.code,
+                accountName: entry.account.name,
+                accountType: entry.account.type,
+                direction: entry.direction,
+                amount: entry.amount,
+                createdAt: entry.createdAt.toISOString(),
+            })),
+        })),
+        webhookDeliveries: pi.webhookDeliveries.map((w) => ({
+            id: w.id,
+            eventType: w.eventType,
+            targetUrl: w.targetUrl,
+            signature: w.signature,
+            requestPayload: w.requestPayload,
+            responseStatus: w.responseStatus,
+            responseBody: w.responseBody,
+            latencyMs: w.latencyMs,
+            attempt: w.attempt,
+            delivered: w.delivered,
+            createdAt: w.createdAt.toISOString(),
+        })),
     };
 }
 
 /**
- * Get a single payment intent by ID (for public checkout - legacy)
- * Returns limited public data without clientSecret
- */
-export async function getPaymentIntentById(
-    id: string
-): Promise<PublicPaymentIntentResponse> {
-    const paymentIntent = await db.paymentIntent.findUnique({
-        where: { id },
-        include: { merchant: true },
-    });
-
-    if (!paymentIntent) {
-        throw Errors.notFound('Payment intent');
-    }
-
-    return {
-        id: paymentIntent.id,
-        amount: paymentIntent.amount,
-        currency: paymentIntent.currency,
-        status: paymentIntent.status,
-        paymentMethod: paymentIntent.paymentMethod,
-        metadata: paymentIntent.metadata as Record<string, unknown> | null,
-        failureReason: paymentIntent.failureReason,
-        createdAt: paymentIntent.createdAt.toISOString(),
-        merchant: {
-            name: paymentIntent.merchant.name ?? 'Unknown Merchant',
-            logo: null,
-        },
-    };
-}
-
-/**
- * List payment intents with filters and pagination
+ * List PaymentIntents with optional status filter, date range, and cursor pagination.
  */
 export async function listPaymentIntents(
     merchantId: number,
-    query: ListPaymentIntentsQuery
+    query: Partial<ListPaymentIntentsQuery> = {}
 ): Promise<{ data: PaymentIntentResponse[]; hasMore: boolean }> {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const where: any = {
-        merchantId,
-    };
+    const where: Prisma.PaymentIntentWhereInput = { merchantId };
 
-    // Apply status filter
     if (query.status) {
         where.status = query.status;
     }
 
-    // Apply date filters
     if (query.created_gte || query.created_lte) {
-        where.createdAt = {};
-        if (query.created_gte) {
-            where.createdAt.gte = query.created_gte;
-        }
-        if (query.created_lte) {
-            where.createdAt.lte = query.created_lte;
-        }
+        where.createdAt = {
+            ...(query.created_gte ? { gte: query.created_gte } : {}),
+            ...(query.created_lte ? { lte: query.created_lte } : {}),
+        };
     }
 
-    // Apply cursor-based pagination
-    let cursor: { id: string } | undefined = undefined;
-    if (query.starting_after) {
-        cursor = { id: query.starting_after };
-    }
-
-    // Fetch limit + 1 to check for more
-    const limit = query.limit ?? 10;
-    const paymentIntents = await db.paymentIntent.findMany({
+    const limit = query.limit ?? 20;
+    const rows = await db.paymentIntent.findMany({
         where,
         orderBy: { createdAt: 'desc' },
         take: limit + 1,
-        ...(cursor && {
-            skip: 1, // Skip the cursor
-            cursor,
-        }),
+        ...(query.starting_after
+            ? {
+                  skip: 1,
+                  cursor: { id: query.starting_after },
+              }
+            : {}),
     });
 
-    const hasMore = paymentIntents.length > limit;
-    const data = paymentIntents.slice(0, limit).map(toResponse);
-
-    return { data, hasMore };
+    const hasMore = rows.length > limit;
+    return {
+        data: rows.slice(0, limit).map(toResponse),
+        hasMore,
+    };
 }
 
 /**
- * Confirm a payment intent (atomic operation)
- * Transitions: created → processing
- * Sends request to bank simulator for async processing
+ * Safe public view for Hosted Checkout.
+ */
+export async function getPublicCheckoutIntent(
+    id: string,
+    secret?: string | null
+): Promise<PublicCheckoutIntent> {
+    const pi = await db.paymentIntent.findUnique({
+        where: { id },
+        include: {
+            merchant: { select: { name: true } },
+            events: { orderBy: { createdAt: 'asc' } },
+        },
+    });
+
+    if (!pi) {
+        throw Errors.notFound('Payment intent');
+    }
+
+    if (secret && pi.clientSecret !== secret) {
+        throw Errors.unauthorized('Invalid clientSecret');
+    }
+
+    return {
+        id: pi.id,
+        amount: pi.amount,
+        currency: pi.currency,
+        status: pi.status,
+        paymentMethod: pi.paymentMethod,
+        customerRef: pi.customerRef,
+        description: pi.description,
+        failureReason: pi.failureReason,
+        bankReference: pi.bankReference,
+        createdAt: pi.createdAt.toISOString(),
+        confirmedAt: pi.confirmedAt?.toISOString() ?? null,
+        processedAt: pi.processedAt?.toISOString() ?? null,
+        merchantName: pi.merchant.name,
+        events: pi.events.map((e) => ({
+            id: e.id,
+            type: e.type,
+            actor: e.actor,
+            detail: e.detail,
+            createdAt: e.createdAt.toISOString(),
+        })),
+    };
+}
+
+/**
+ * Confirm a PaymentIntent atomically (`created` -> `processing`) and trigger the bank simulator.
  */
 export async function confirmPayment(
     id: string,
     merchantId: number,
-    paymentMethod: PaymentMethod
+    input: ConfirmPaymentInput,
+    actor: 'merchant_api' | 'checkout' | 'console' = 'merchant_api',
+    originBaseUrl?: string
 ): Promise<PaymentIntentResponse> {
-    // Atomic conditional update - only succeeds if status is 'created'
-    // This prevents race conditions where two requests try to confirm simultaneously
-    const updated = await db.paymentIntent.updateMany({
-        where: {
-            id,
-            merchantId,
-            status: 'created', // Only update if still in 'created' state
-        },
-        data: {
-            status: 'processing',
-            paymentMethod,
-        },
-    });
+    const resolvedOutcome = resolveTestOutcome(
+        input.paymentMethod,
+        input.instrument ?? input.customerRef,
+        input.testOutcome
+    );
+    const customerRef =
+        input.customerRef?.trim() || formatCustomerRef(input.paymentMethod, input.instrument);
 
-    // Check if update succeeded
-    if (updated.count === 0) {
-        // Either not found or invalid status - fetch to determine which
-        const existing = await db.paymentIntent.findFirst({
-            where: { id, merchantId },
+    const updated = await db.$transaction(async (tx: TransactionClient) => {
+        const res = await tx.paymentIntent.updateMany({
+            where: {
+                id,
+                merchantId,
+                status: 'created',
+            },
+            data: {
+                status: 'processing',
+                paymentMethod: input.paymentMethod,
+                testOutcome: resolvedOutcome,
+                customerRef,
+                confirmedAt: new Date(),
+            },
         });
 
-        if (!existing) {
+        if (res.count === 0) {
+            const existing = await tx.paymentIntent.findFirst({
+                where: { id, merchantId },
+            });
+            if (!existing) {
+                throw Errors.notFound('Payment intent');
+            }
+            throw Errors.invalidPaymentStatus(existing.status, ['created']);
+        }
+
+        const fresh = await tx.paymentIntent.findUnique({ where: { id } });
+        if (!fresh) {
             throw Errors.notFound('Payment intent');
         }
 
-        throw Errors.invalidPaymentStatus(existing.status, ['created']);
-    }
+        await tx.paymentEvent.create({
+            data: {
+                paymentIntentId: id,
+                type: 'intent.confirmed',
+                actor,
+                detail: `Confirmed via ${input.paymentMethod} (scenario: ${resolvedOutcome})`,
+            },
+        });
 
-    // Fetch the updated record
-    const paymentIntent = await db.paymentIntent.findUnique({
-        where: { id },
+        return fresh;
     });
 
-    if (!paymentIntent) {
-        throw Errors.notFound('Payment intent');
-    }
-
-    // Send to bank simulator for async processing with timeout
-    const baseUrl = process.env.NEXTAUTH_URL || 'http://localhost:3000';
+    const baseUrl = (originBaseUrl || process.env.NEXTAUTH_URL || 'http://localhost:3000').replace(
+        /\/$/,
+        ''
+    );
     const bankSimulatorUrl = `${baseUrl}/api/bank-simulator/process`;
     const callbackUrl = `${baseUrl}/api/webhooks/bank`;
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), BANK_SIMULATOR_TIMEOUT_MS);
+
     try {
-        console.log(`[Payment] Sending payment ${id} to bank simulator`);
+        const response = await fetch(bankSimulatorUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-Bank-Internal-Secret': getBankWebhookSecret(),
+            },
+            body: JSON.stringify({
+                paymentIntentId: id,
+                amount: updated.amount,
+                method: input.paymentMethod,
+                testOutcome: resolvedOutcome,
+                callbackUrl,
+            }),
+            signal: controller.signal,
+        });
 
-        // Create abort controller for timeout
-        const controller = new AbortController();
-        const timeoutId = setTimeout(
-            () => controller.abort(),
-            BANK_SIMULATOR_TIMEOUT_MS
-        );
-
-        try {
-            const response = await fetch(bankSimulatorUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    paymentIntentId: id,
-                    amount: paymentIntent.amount,
-                    method: paymentMethod,
-                    callbackUrl,
-                }),
-                signal: controller.signal,
-            });
-
-            clearTimeout(timeoutId);
-
-            if (response.ok) {
-                const result = await response.json();
-                console.log(
-                    `[Payment] Bank simulator acknowledged: ${JSON.stringify(result)}`
-                );
-            } else {
-                console.error(
-                    `[Payment] Bank simulator error: ${response.status}`
-                );
-                // Mark payment as failed if bank simulator rejects
-                await handleBankSimulatorFailure(id, `Bank simulator returned ${response.status}`);
-            }
-        } catch (fetchError) {
-            clearTimeout(timeoutId);
-            throw fetchError;
+        if (!response.ok) {
+            await markSimulatorDispatchFailed(id, `Bank simulator rejected request (${response.status})`);
+            const failed = await db.paymentIntent.findUnique({ where: { id } });
+            if (failed) return toResponse(failed);
         }
-    } catch (error) {
-        // Handle timeout or network errors
-        const errorMessage =
-            error instanceof Error && error.name === 'AbortError'
+    } catch (err) {
+        const reason =
+            err instanceof Error && err.name === 'AbortError'
                 ? 'Bank simulator request timed out'
-                : `Failed to contact bank simulator: ${error}`;
-
-        console.error(`[Payment] ${errorMessage}`);
-
-        // Mark payment as failed on timeout/error so it doesn't stay stuck
-        await handleBankSimulatorFailure(id, errorMessage);
+                : `Failed to reach bank simulator: ${err instanceof Error ? err.message : String(err)}`;
+        await markSimulatorDispatchFailed(id, reason);
+        const failed = await db.paymentIntent.findUnique({ where: { id } });
+        if (failed) return toResponse(failed);
+    } finally {
+        clearTimeout(timeoutId);
     }
 
-    return toResponse(paymentIntent);
+    return toResponse(updated);
 }
 
-/**
- * Handle bank simulator failure by marking payment as failed
- */
-async function handleBankSimulatorFailure(
-    id: string,
-    reason: string
-): Promise<void> {
-    try {
-        await db.paymentIntent.update({
-            where: { id },
+async function markSimulatorDispatchFailed(id: string, reason: string) {
+    await db.$transaction(async (tx: TransactionClient) => {
+        const updated = await tx.paymentIntent.updateMany({
+            where: { id, status: 'processing' },
             data: {
                 status: 'failed',
+                processedAt: new Date(),
                 failureReason: reason,
             },
         });
-        console.log(`[Payment] Marked payment ${id} as failed: ${reason}`);
-    } catch (updateError) {
-        console.error(
-            `[Payment] Failed to update payment status: ${updateError}`
-        );
-    }
+        if (updated.count > 0) {
+            await tx.paymentEvent.create({
+                data: {
+                    paymentIntentId: id,
+                    type: 'intent.failed',
+                    actor: 'system',
+                    detail: reason,
+                },
+            });
+        }
+    });
+}
+
+interface BankCallbackPayload {
+    eventId: string;
+    paymentIntentId: string;
+    status: 'succeeded' | 'failed';
+    processedAt: string;
+    bankReference?: string;
+    failureReason?: string;
 }
 
 /**
- * Cancel a payment intent (atomic operation)
- * Transitions: created → canceled
+ * Verify and process an inbound signed bank webhook atomically.
+ * Guarantees idempotent deduplication via `InboundWebhookEvent.eventId`
+ * and atomic state transition (`processing` -> `succeeded | failed`) inside a single DB transaction.
  */
-export async function cancelPayment(
-    id: string,
-    merchantId: number
-): Promise<PaymentIntentResponse> {
-    // Atomic conditional update - only succeeds if status is 'created'
-    const updated = await db.paymentIntent.updateMany({
-        where: {
-            id,
-            merchantId,
-            status: 'created', // Only cancel if still in 'created' state
-        },
-        data: {
-            status: 'canceled',
-        },
-    });
+export async function processBankWebhook(
+    rawBody: string,
+    signatureHeader: string | null
+): Promise<
+    | { ok: true; status: number; body: Record<string, unknown> }
+    | { ok: false; status: number; body: Record<string, unknown> }
+> {
+    const verification = verifyWebhookSignature(
+        getBankWebhookSecret(),
+        signatureHeader,
+        rawBody
+    );
 
-    // Check if update succeeded
-    if (updated.count === 0) {
-        // Either not found or invalid status - fetch to determine which
-        const existing = await db.paymentIntent.findFirst({
-            where: { id, merchantId },
+    if (!verification.valid) {
+        return {
+            ok: false,
+            status: 401,
+            body: {
+                error: {
+                    code: 'unauthorized',
+                    message: `Invalid webhook signature: ${verification.reason}`,
+                },
+            },
+        };
+    }
+
+    let payload: BankCallbackPayload;
+    try {
+        payload = JSON.parse(rawBody) as BankCallbackPayload;
+    } catch {
+        return {
+            ok: false,
+            status: 400,
+            body: { error: { code: 'validation_error', message: 'Invalid JSON payload' } },
+        };
+    }
+
+    if (
+        !payload.eventId ||
+        !payload.paymentIntentId ||
+        (payload.status !== 'succeeded' && payload.status !== 'failed') ||
+        !payload.processedAt
+    ) {
+        return {
+            ok: false,
+            status: 400,
+            body: {
+                error: {
+                    code: 'validation_error',
+                    message: 'Missing required fields: eventId, paymentIntentId, status, processedAt',
+                },
+            },
+        };
+    }
+
+    const txResult = await db.$transaction(async (tx: TransactionClient) => {
+        // 1. Deduplicate by eventId inside transaction
+        try {
+            await tx.inboundWebhookEvent.create({
+                data: {
+                    eventId: payload.eventId,
+                    paymentIntentId: payload.paymentIntentId,
+                    status: payload.status,
+                },
+            });
+        } catch (err) {
+            if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+                return { duplicate: true as const };
+            }
+            throw err;
+        }
+
+        const existing = await tx.paymentIntent.findUnique({
+            where: { id: payload.paymentIntentId },
         });
-
         if (!existing) {
-            throw Errors.notFound('Payment intent');
+            return { notFound: true as const };
         }
 
-        throw Errors.invalidPaymentStatus(existing.status, ['created']);
-    }
+        const feeAmount = payload.status === 'succeeded' ? computePlatformFee(existing.amount) : 0;
 
-    // Fetch the updated record
-    const paymentIntent = await db.paymentIntent.findUnique({
-        where: { id },
-    });
-
-    if (!paymentIntent) {
-        throw Errors.notFound('Payment intent');
-    }
-
-    return toResponse(paymentIntent);
-}
-
-/**
- * Refund a payment intent (atomic operation with balance check)
- * Transitions: succeeded → refunded
- * Creates a reverse wallet transaction with balance validation
- */
-export async function refundPayment(
-    id: string,
-    merchantId: number
-): Promise<PaymentIntentResponse> {
-    // Use transaction for atomicity - includes status check inside transaction
-    const updated = await db.$transaction(async (tx: TransactionClient) => {
-        // Re-fetch inside transaction to prevent race conditions
-        const paymentIntent = await tx.paymentIntent.findFirst({
-            where: { id, merchantId },
-            include: { user: { include: { wallet: true } } },
-        });
-
-        if (!paymentIntent) {
-            throw Errors.notFound('Payment intent');
-        }
-
-        // Validate status transition inside transaction
-        if (paymentIntent.status !== 'succeeded') {
-            throw Errors.invalidPaymentStatus(paymentIntent.status, [
-                'succeeded',
-            ]);
-        }
-
-        // Update payment intent status atomically
-        const refundedIntent = await tx.paymentIntent.update({
-            where: { id },
+        // 2. Atomic conditional transition: processing -> succeeded | failed
+        const updated = await tx.paymentIntent.updateMany({
+            where: {
+                id: payload.paymentIntentId,
+                status: 'processing',
+            },
             data: {
-                status: 'refunded',
+                status: payload.status,
+                feeAmount,
+                processedAt: new Date(payload.processedAt),
+                bankReference: payload.bankReference ?? null,
+                failureReason:
+                    payload.status === 'failed'
+                        ? payload.failureReason || 'Payment declined'
+                        : null,
             },
         });
 
-        // If there's a user with a wallet, debit the refund amount with balance check
-        if (paymentIntent.user?.wallet) {
-            const wallet = paymentIntent.user.wallet;
-
-            // Check sufficient balance before decrementing
-            if (wallet.balance < paymentIntent.amount) {
-                throw Errors.insufficientFunds(
-                    paymentIntent.amount,
-                    wallet.balance
-                );
-            }
-
-            // Create debit transaction for the refund
-            await tx.walletTransaction.create({
-                data: {
-                    walletId: wallet.id,
-                    type: 'debit',
-                    amount: paymentIntent.amount,
-                    reference: paymentIntent.id,
-                    description: `Refund for payment ${paymentIntent.id}`,
-                },
-            });
-
-            // Update wallet balance with conditional check (belt and suspenders)
-            const updateResult = await tx.wallet.updateMany({
-                where: {
-                    id: wallet.id,
-                    balance: { gte: paymentIntent.amount }, // Only update if sufficient balance
-                },
-                data: {
-                    balance: {
-                        decrement: paymentIntent.amount,
-                    },
-                },
-            });
-
-            if (updateResult.count === 0) {
-                throw Errors.insufficientFunds(
-                    paymentIntent.amount,
-                    0 // Balance insufficient or changed during transaction
-                );
-            }
+        if (updated.count === 0) {
+            return { alreadyProcessed: true as const, currentStatus: existing.status };
         }
 
-        return refundedIntent;
+        await tx.paymentEvent.create({
+            data: {
+                paymentIntentId: existing.id,
+                type: 'bank.callback_verified',
+                actor: 'bank_simulator',
+                detail:
+                    payload.status === 'succeeded'
+                        ? `HMAC-SHA256 verified (${payload.bankReference ?? 'OK'})`
+                        : `Declined: ${payload.failureReason ?? 'Payment failed'}`,
+            },
+        });
+
+        if (payload.status === 'succeeded') {
+            const journal = await postPaymentSettlement(tx, {
+                id: existing.id,
+                merchantId: existing.merchantId,
+                amount: existing.amount,
+                feeAmount,
+            });
+
+            await tx.paymentEvent.createMany({
+                data: [
+                    {
+                        paymentIntentId: existing.id,
+                        type: 'ledger.posted',
+                        actor: 'system',
+                        detail: `Journal ${journal.id} (fee: ${formatInr(feeAmount)})`,
+                    },
+                    {
+                        paymentIntentId: existing.id,
+                        type: 'intent.succeeded',
+                        actor: 'system',
+                        detail: 'Payment settled',
+                    },
+                ],
+            });
+        } else {
+            await tx.paymentEvent.create({
+                data: {
+                    paymentIntentId: existing.id,
+                    type: 'intent.failed',
+                    actor: 'system',
+                    detail: 'No ledger entries posted',
+                },
+            });
+        }
+
+        const fresh = await tx.paymentIntent.findUnique({ where: { id: existing.id } });
+        return { duplicate: false as const, intent: fresh! };
     });
 
-    return toResponse(updated);
+    if ('notFound' in txResult) {
+        return {
+            ok: false,
+            status: 404,
+            body: { error: { code: 'resource_not_found', message: 'Payment intent not found' } },
+        };
+    }
+
+    if (txResult.duplicate) {
+        return {
+            ok: true,
+            status: 200,
+            body: { received: true, duplicate: true },
+        };
+    }
+
+    if ('alreadyProcessed' in txResult) {
+        return {
+            ok: true,
+            status: 200,
+            body: { received: true, alreadyProcessed: true, status: txResult.currentStatus },
+        };
+    }
+
+    // 3. Dispatch signed outbound webhook to merchant after DB commit
+    const intent = txResult.intent;
+    try {
+        await dispatchMerchantWebhook(
+            intent.merchantId,
+            intent.id,
+            intent.status === 'succeeded' ? 'payment.succeeded' : 'payment.failed',
+            webhookPayloadData(intent)
+        );
+    } catch (err) {
+        console.error('[Payment] Failed to dispatch merchant webhook:', err);
+    }
+
+    return {
+        ok: true,
+        status: 200,
+        body: {
+            received: true,
+            paymentIntentId: intent.id,
+            newStatus: intent.status,
+        },
+    };
+}
+
+/**
+ * Cancel a PaymentIntent (`created` -> `canceled`).
+ */
+export async function cancelPayment(
+    id: string,
+    merchantId: number,
+    actor: 'merchant_api' | 'console' = 'merchant_api'
+): Promise<PaymentIntentResponse> {
+    const intent = await db.$transaction(async (tx: TransactionClient) => {
+        const res = await tx.paymentIntent.updateMany({
+            where: {
+                id,
+                merchantId,
+                status: 'created',
+            },
+            data: {
+                status: 'canceled',
+                canceledAt: new Date(),
+            },
+        });
+
+        if (res.count === 0) {
+            const existing = await tx.paymentIntent.findFirst({ where: { id, merchantId } });
+            if (!existing) throw Errors.notFound('Payment intent');
+            throw Errors.invalidPaymentStatus(existing.status, ['created']);
+        }
+
+        await tx.paymentEvent.create({
+            data: {
+                paymentIntentId: id,
+                type: 'intent.canceled',
+                actor,
+                detail: 'Payment intent canceled prior to confirmation',
+            },
+        });
+
+        return (await tx.paymentIntent.findUnique({ where: { id } }))!;
+    });
+
+    try {
+        await dispatchMerchantWebhook(
+            intent.merchantId,
+            intent.id,
+            'payment.canceled',
+            webhookPayloadData(intent)
+        );
+    } catch (err) {
+        console.error('[Payment] Failed to dispatch cancel webhook:', err);
+    }
+
+    return toResponse(intent);
+}
+
+/**
+ * Refund a settled PaymentIntent (`succeeded` -> `refunded`) and post balanced reversing ledger entries.
+ */
+export async function refundPayment(
+    id: string,
+    merchantId: number,
+    actor: 'merchant_api' | 'console' = 'merchant_api'
+): Promise<PaymentIntentResponse> {
+    const intent = await db.$transaction(async (tx: TransactionClient) => {
+        const res = await tx.paymentIntent.updateMany({
+            where: {
+                id,
+                merchantId,
+                status: 'succeeded',
+            },
+            data: {
+                status: 'refunded',
+                refundedAt: new Date(),
+            },
+        });
+
+        if (res.count === 0) {
+            const existing = await tx.paymentIntent.findFirst({ where: { id, merchantId } });
+            if (!existing) throw Errors.notFound('Payment intent');
+            throw Errors.invalidPaymentStatus(existing.status, ['succeeded']);
+        }
+
+        const fresh = (await tx.paymentIntent.findUnique({ where: { id } }))!;
+
+        const journal = await postPaymentRefund(tx, {
+            id: fresh.id,
+            merchantId: fresh.merchantId,
+            amount: fresh.amount,
+            feeAmount: fresh.feeAmount,
+        });
+
+        await tx.paymentEvent.createMany({
+            data: [
+                {
+                    paymentIntentId: id,
+                    type: 'ledger.posted',
+                    actor,
+                    detail: `Reversal journal ${journal.id} posted`,
+                },
+                {
+                    paymentIntentId: id,
+                    type: 'intent.refunded',
+                    actor,
+                    detail: `Full refund of ${formatInr(fresh.amount)} issued`,
+                },
+            ],
+        });
+
+        return fresh;
+    });
+
+    try {
+        await dispatchMerchantWebhook(
+            intent.merchantId,
+            intent.id,
+            'payment.refunded',
+            webhookPayloadData(intent)
+        );
+    } catch (err) {
+        console.error('[Payment] Failed to dispatch refund webhook:', err);
+    }
+
+    return toResponse(intent);
 }

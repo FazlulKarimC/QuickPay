@@ -1,134 +1,63 @@
 # QuickPay
 
-Educational payment gateway project built with a Turborepo monorepo and a single Next.js app.
+Lightweight **Payment Gateway & Double-Entry Ledger Sandbox** built with Next.js 16, Prisma, PostgreSQL, and Turborepo.
 
-## What this project includes
+Designed to demonstrate core fintech correctness patterns without heavy infrastructure:
 
-- Dual auth flows with NextAuth (user + merchant credentials)
-- Merchant payment-intent API (create, list, get, confirm, cancel, refund)
-- Simulated bank processor + webhook callback flow
-- User wallet APIs and dashboard flows
-- P2P transfer server action
-- Prisma + PostgreSQL data layer
+- **Strict PaymentIntent state machine** (`created → processing → succeeded | failed | canceled | refunded`) enforced via atomic conditional `updateMany`
+- **Append-only double-entry ledger** (`customer_clearing`, `merchant_payable`, `platform_fee_revenue`) with 200 bps fee splits, refund reversals, and live `/api/reconcile` invariant checks (`SUM(debits) === SUM(credits)` and `Assets === Liabilities + Revenue`)
+- **Signed webhooks in both directions** (`t=<ts>,v1=<hmac_sha256>`) verified with `crypto.timingSafeEqual`, replay protection via `InboundWebhookEvent`, outbound `WebhookDelivery` logs, manual replay, and a built-in `/api/sandbox/webhook-sink`
+- **Scoped idempotency keys** (`(merchantId, key, endpoint)`) with canonical JSON payload hashing (`Idempotency-Replayed: true` on match, `409 Conflict` on mismatch)
+- **Deterministic hosted checkout** (`/checkout/[paymentIntentId]`) supporting Card, UPI, and Netbanking test presets
+- **Hashed API keys & tenant isolation** (keys stored as prefix + SHA-256 hash; sliding-window rate limiting wired via `withApiAuth`)
 
-## Tech stack
-
-- Next.js 16 (App Router)
-- TypeScript
-- Prisma
-- PostgreSQL
-- NextAuth
-- Tailwind CSS
-- Turborepo workspaces
-
-## Monorepo structure
+## Structure
 
 ```text
 apps/
-  quickpay-app/     # Main Next.js app
+  quickpay-app/     # Next.js 16 App Router (API, Console, Hosted Checkout, Tests)
 packages/
-  db/               # Prisma schema, migrations, seed
-  ui/               # Shared UI components
-  store/            # Shared state package
+  db/               # Prisma schema & seed script
+  eslint-config/    # Shared ESLint config
+  typescript-config/# Shared TS config
 ```
 
-## Prerequisites
+## Local Setup
 
-- Node.js 18+
-- npm 10+
-- PostgreSQL (local or managed)
-
-## Environment variables
-
-Create a root `.env` file:
-
-```env
-DATABASE_URL="postgresql://user:pass@localhost:5432/quickpay"
-
-NEXTAUTH_SECRET="replace-with-strong-secret"
-NEXTAUTH_URL="http://localhost:3000"
-
-# Bank simulator behavior
-BANK_SUCCESS_RATE=0.8
-BANK_MIN_DELAY_MS=2000
-BANK_MAX_DELAY_MS=5000
-ALLOWED_CALLBACK_DOMAINS=localhost:3000
-
-# Rate-limit module settings
-RATE_LIMIT_WINDOW_MS=60000
-RATE_LIMIT_MAX_REQUESTS=100
-RATE_LIMIT_MAX_API_REQUESTS=1000
-```
-
-## Local setup
-
-1. Install dependencies
+1. Install dependencies:
 
 ```bash
 npm install
 ```
 
-2. Apply Prisma migrations
+2. Configure root `.env` with `DATABASE_URL`, `NEXTAUTH_SECRET`, and `NEXTAUTH_URL="http://localhost:3000"`.
+
+3. Push schema & seed demo data:
 
 ```bash
-npx prisma migrate dev --schema packages/db/prisma/schema.prisma
+npm exec --workspace=@repo/db -- prisma db push
+node packages/db/prisma/seed.js
 ```
 
-3. Seed local data
-
-```bash
-npx prisma db seed --schema packages/db/prisma/schema.prisma
-```
-
-4. Start dev server
+4. Run dev server:
 
 ```bash
 npm run dev
 ```
 
-App runs at `http://localhost:3000`.
+Open `http://localhost:3000`.
 
-## Useful scripts
+## Demo Credentials
 
-From repo root:
+- **Console login**: `demo@quickpay.dev` / `password123` (or click **Open Demo Sandbox** on `/`)
+- **API key (`X-API-Key`)**: `qp_test_demo_key_quickpay_2026`
+- **Webhook secret**: `whsec_demo_quickpay_sandbox_2026`
 
-- `npm run dev` - run workspace dev tasks
-- `npm run build` - build all workspaces
-- `npm run lint` - lint all workspaces
-- `npm run format` - format ts/tsx/md files
+## Scripts
 
-From `apps/quickpay-app`:
+- `npm run dev` — start dev server on port 3000
+- `npm test` — run Vitest unit tests (HMAC signatures, state machine, ledger invariants)
+- `npm run lint` — run ESLint with `--max-warnings 0`
+- `npm run build` — production Turborepo build
 
-- `npm run dev` - Next dev on port 3000
-- `npm run build` - production build
-- `npm run start` - start production server
-- `npm run lint` - app lint
-
-## Seed test credentials
-
-- User:
-  - phone: `1111111111`
-  - password: `password`
-- Merchant:
-  - phone: `3333333333`
-  - password: `password`
-  - API key (seeded merchant): `test_api_key_123456789`
-
-## Key routes
-
-- User app: `/login`, `/user/dashboard`, `/user/transfer`, `/user/p2p`, `/user/transactions`
-- Merchant app: `/merchant/login`, `/merchant/dashboard`, `/merchant/transactions`, `/merchant/settings`
-- Checkout: `/checkout/[paymentIntentId]`
-- API base: `/api/*`
-
-## API docs
-
-See `API.md` for endpoint details, request/response formats, auth requirements, and examples.
-
-## Deployment notes
-
-- Set all required env vars in your host.
-- Use a production PostgreSQL database.
-- Ensure `NEXTAUTH_URL` points to the deployed URL.
-- Use a strong `NEXTAUTH_SECRET` in production.
-- Run `npm run lint` and `npm run build` in CI before deploy.
+See [API.md](./API.md) for endpoint reference and `curl` examples.

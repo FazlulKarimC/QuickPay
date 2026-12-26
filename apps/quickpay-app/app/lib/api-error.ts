@@ -94,7 +94,7 @@ export const Errors = {
   invalidIdempotencyKey: () =>
     new ApiError(
       'invalid_idempotency_key',
-      'Idempotency key must be a valid UUID v4',
+      'Idempotency-Key must be 16-64 characters matching [a-zA-Z0-9_-]',
       400
     ),
 

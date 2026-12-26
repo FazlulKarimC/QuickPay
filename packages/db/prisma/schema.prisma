@@ -1,5 +1,5 @@
 generator client {
-  provider = "prisma-client-js"
+  provider   = "prisma-client-js"
   engineType = "binary"
 }
 
@@ -8,136 +8,191 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// ==================== USER & AUTH ====================
-
-model User {
-  id                Int             @id @default(autoincrement())
-  email             String?         @unique
-  name              String?
-  number            String          @unique
-  password          String
-  
-  // Relations
-  wallet            Wallet?
-  paymentIntents    PaymentIntent[]
-  sentTransfers     p2pTransfer[]   @relation(name: "FromUserRelation")
-  receivedTransfers p2pTransfer[]   @relation(name: "ToUserRelation")
-}
+// ==================== MERCHANTS ====================
 
 model Merchant {
-  id             Int             @id @default(autoincrement())
-  email          String?         @unique
-  number         String          @unique  // Phone number for auth
-  password       String                   // Hashed password
-  name           String?
-  auth_type      AuthType        @default(Google)
-  apiKey         String          @unique @default(cuid())
-  webhookUrl     String?
-  
-  // Relations
-  paymentIntents PaymentIntent[]
-  
-  createdAt      DateTime        @default(now())
-  updatedAt      DateTime        @updatedAt
+  id            Int      @id @default(autoincrement())
+  email         String   @unique
+  password      String
+  name          String
+  apiKeyPrefix  String
+  apiKeyHash    String   @unique
+  webhookUrl    String?
+  webhookSecret String
+
+  paymentIntents    PaymentIntent[]
+  ledgerAccounts    LedgerAccount[]
+  ledgerJournals    LedgerJournal[]
+  idempotencyKeys   IdempotencyKey[]
+  webhookDeliveries WebhookDelivery[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 }
 
-// ==================== PAYMENT SYSTEM ====================
+// ==================== PAYMENT INTENTS ====================
 
 model PaymentIntent {
-  id              String          @id @default(cuid())
-  amount          Int             // Amount in smallest currency unit (paise)
-  currency        String          @default("INR")
-  status          PaymentStatus   @default(created)
-  clientSecret    String          @unique @default(cuid())
-  idempotencyKey  String?         @unique
-  paymentMethod   PaymentMethod?
-  metadata        Json?
-  failureReason   String?
-  bankReference   String?
-  
-  // Relations
+  id            String         @id
+  amount        Int // Positive integer in paise (1 INR = 100 paise)
+  feeAmount     Int            @default(0) // Platform fee in paise
+  currency      String         @default("INR")
+  status        PaymentStatus  @default(created)
+  clientSecret  String         @unique
+  paymentMethod PaymentMethod?
+  testOutcome   String?
+  customerRef   String?
+  description   String?
+  metadata      Json?
+  failureReason String?
+  bankReference String?
+
+  merchantId Int
+  merchant   Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+
+  events            PaymentEvent[]
+  journals          LedgerJournal[]
+  webhookDeliveries WebhookDelivery[]
+
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  confirmedAt DateTime?
+  processedAt DateTime?
+  refundedAt  DateTime?
+  canceledAt  DateTime?
+
+  @@index([merchantId, createdAt])
+  @@index([merchantId, status])
+}
+
+model PaymentEvent {
+  id              String        @id @default(cuid())
+  paymentIntentId String
+  paymentIntent   PaymentIntent @relation(fields: [paymentIntentId], references: [id], onDelete: Cascade)
+  type            String // e.g., intent.created, intent.confirmed, bank.callback_verified, ledger.posted, webhook.delivered
+  actor           String // e.g., merchant_api, checkout, console, bank_simulator, system
+  detail          String?
+  payload         Json?
+  createdAt       DateTime      @default(now())
+
+  @@index([paymentIntentId, createdAt])
+}
+
+// ==================== DOUBLE-ENTRY LEDGER ====================
+
+model LedgerAccount {
+  id         String            @id @default(cuid())
+  merchantId Int
+  merchant   Merchant          @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  code       String // customer_clearing | merchant_payable | platform_fee_revenue
+  name       String
+  type       LedgerAccountType
+  currency   String            @default("INR")
+  balance    Int               @default(0) // Cached normal-side balance in paise
+
+  entries LedgerEntry[]
+
+  createdAt DateTime @default(now())
+
+  @@unique([merchantId, code])
+}
+
+model LedgerJournal {
+  id              String        @id
   merchantId      Int
-  merchant        Merchant        @relation(fields: [merchantId], references: [id])
-  userId          Int?
-  user            User?           @relation(fields: [userId], references: [id])
-  
-  createdAt       DateTime        @default(now())
-  updatedAt       DateTime        @updatedAt
-  processedAt     DateTime?
-  
-  @@index([merchantId])
-  @@index([userId])
-  @@index([status])
+  merchant        Merchant      @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  paymentIntentId String
+  paymentIntent   PaymentIntent @relation(fields: [paymentIntentId], references: [id], onDelete: Cascade)
+  type            JournalType
+  description     String
+  createdAt       DateTime      @default(now())
+
+  entries LedgerEntry[]
+
+  @@index([merchantId, createdAt])
+  @@index([paymentIntentId])
 }
 
-// ==================== WALLET SYSTEM ====================
+model LedgerEntry {
+  id        String         @id @default(cuid())
+  journalId String
+  journal   LedgerJournal  @relation(fields: [journalId], references: [id], onDelete: Cascade)
+  accountId String
+  account   LedgerAccount  @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  direction EntryDirection
+  amount    Int // Strictly positive integer in paise
+  createdAt DateTime       @default(now())
 
-model Wallet {
-  id           String              @id @default(cuid())
-  userId       Int                 @unique
-  user         User                @relation(fields: [userId], references: [id])
-  balance      Int                 @default(0) // In paise (1 INR = 100 paise)
-  
-  transactions WalletTransaction[]
-  
-  createdAt    DateTime            @default(now())
-  updatedAt    DateTime            @updatedAt
+  @@index([accountId, createdAt])
+  @@index([journalId])
 }
 
-model WalletTransaction {
-  id          String          @id @default(cuid())
-  walletId    String
-  wallet      Wallet          @relation(fields: [walletId], references: [id])
-  type        TransactionType
-  amount      Int             // In paise
-  reference   String          // PaymentIntent ID or P2P transfer ID
-  description String?
-  
-  createdAt   DateTime        @default(now())
-  
-  @@index([walletId])
+// ==================== IDEMPOTENCY & WEBHOOKS ====================
+
+model IdempotencyKey {
+  id           String   @id @default(cuid())
+  merchantId   Int
+  merchant     Merchant @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  key          String
+  endpoint     String
+  requestHash  String
+  statusCode   Int
+  responseBody Json
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+
+  @@unique([merchantId, key, endpoint])
 }
 
-// ==================== P2P TRANSFERS ====================
+model InboundWebhookEvent {
+  id              String   @id @default(cuid())
+  eventId         String   @unique
+  paymentIntentId String
+  status          String
+  receivedAt      DateTime @default(now())
+}
 
-model p2pTransfer {
-  id         Int      @id @default(autoincrement())
-  amount     Int
-  timestamp  DateTime
-  fromUserId Int
-  fromUser   User     @relation(name: "FromUserRelation", fields: [fromUserId], references: [id])
-  toUserId   Int
-  toUser     User     @relation(name: "ToUserRelation", fields: [toUserId], references: [id])
-  
-  @@index([fromUserId])
-  @@index([toUserId])
+model WebhookDelivery {
+  id              String        @id @default(cuid())
+  merchantId      Int
+  merchant        Merchant      @relation(fields: [merchantId], references: [id], onDelete: Cascade)
+  paymentIntentId String
+  paymentIntent   PaymentIntent @relation(fields: [paymentIntentId], references: [id], onDelete: Cascade)
+  eventType       String
+  targetUrl       String
+  signature       String
+  requestPayload  Json
+  responseStatus  Int?
+  responseBody    String?
+  latencyMs       Int?
+  attempt         Int           @default(1)
+  delivered       Boolean       @default(false)
+  createdAt       DateTime      @default(now())
+
+  @@index([merchantId, createdAt])
+  @@index([paymentIntentId])
 }
 
 // ==================== RATE LIMITING ====================
 
 model RateLimitEntry {
   id          String   @id @default(cuid())
-  key         String   // e.g., "api:merchant_id:123" or "ip:192.168.1.1"
+  key         String
   count       Int      @default(1)
   windowStart DateTime
-  
+
   @@index([key, windowStart])
 }
 
 // ==================== ENUMS ====================
 
-enum AuthType {
-  Google
-  Github
-}
-
 enum PaymentStatus {
-  created       // Initial state
-  processing    // Sent to bank
-  succeeded     // Payment complete
-  failed        // Payment failed
-  canceled      // Canceled by user/merchant
-  refunded      // Refunded after success
+  created
+  processing
+  succeeded
+  failed
+  canceled
+  refunded
 }
 
 enum PaymentMethod {
@@ -146,9 +201,19 @@ enum PaymentMethod {
   netbanking
 }
 
-enum TransactionType {
-  credit        // Money added (payment success, refund received)
-  debit         // Money removed (refund issued, P2P sent)
-  p2p_sent      // P2P transfer sent
-  p2p_received  // P2P transfer received
+enum LedgerAccountType {
+  asset
+  liability
+  revenue
+  expense
+}
+
+enum JournalType {
+  payment_settlement
+  payment_refund
+}
+
+enum EntryDirection {
+  debit
+  credit
 }

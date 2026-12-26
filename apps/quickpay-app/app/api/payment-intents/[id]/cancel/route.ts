@@ -1,25 +1,13 @@
-/**
- * Cancel Payment Intent API Route
- * POST - Cancel a payment intent
- */
-
 import { withApiAuth } from '../../../../lib/api-auth';
+import { Errors } from '../../../../lib/api-error';
 import { cancelPayment } from '../../../../lib/services/payment';
 
-/**
- * POST /api/payment-intents/[id]/cancel
- * Cancel a payment intent
- */
-export const POST = withApiAuth(async (request, { merchant, params }) => {
-    const resolvedParams = await params;
-    const id = resolvedParams?.id;
-
+export const POST = withApiAuth(async (_request, { merchant, params }) => {
+    const resolved = await params;
+    const id = resolved?.id;
     if (!id) {
-        return Response.json({ error: { code: 'validation_error', message: 'Missing payment intent ID' } }, { status: 400 });
+        throw Errors.validationError({ id: ['Missing payment intent ID'] });
     }
-
-    // Cancel the payment
-    const paymentIntent = await cancelPayment(id, merchant.id);
-
+    const paymentIntent = await cancelPayment(id, merchant.id, 'merchant_api');
     return Response.json(paymentIntent);
 });

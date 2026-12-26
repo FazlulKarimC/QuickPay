@@ -1,42 +1,35 @@
-/**
- * Confirm Payment Intent API Route
- * POST - Confirm a payment intent
- */
-
 import { withApiAuth } from '../../../../lib/api-auth';
 import { Errors } from '../../../../lib/api-error';
+import { handleIdempotentRequest } from '../../../../lib/idempotency';
 import {
     ConfirmPaymentSchema,
-    parseBody,
     formatZodErrors,
+    parseBody,
 } from '../../../../lib/validations/payment';
 import { confirmPayment } from '../../../../lib/services/payment';
 
-/**
- * POST /api/payment-intents/[id]/confirm
- * Confirm a payment intent for processing
- */
 export const POST = withApiAuth(async (request, { merchant, params }) => {
-    const resolvedParams = await params;
-    const id = resolvedParams?.id;
-
+    const resolved = await params;
+    const id = resolved?.id;
     if (!id) {
-        return Response.json({ error: { code: 'validation_error', message: 'Missing payment intent ID' } }, { status: 400 });
+        throw Errors.validationError({ id: ['Missing payment intent ID'] });
     }
 
-    // Parse and validate request body
-    const parseResult = await parseBody(request, ConfirmPaymentSchema);
-
-    if (!parseResult.success) {
-        throw Errors.validationError(formatZodErrors(parseResult.errors));
+    const parsed = await parseBody(request, ConfirmPaymentSchema);
+    if (!parsed.success) {
+        throw Errors.validationError(formatZodErrors(parsed.errors));
     }
 
-    // Confirm the payment
-    const paymentIntent = await confirmPayment(
-        id,
+    const origin = new URL(request.url).origin;
+
+    return handleIdempotentRequest(
+        request,
         merchant.id,
-        parseResult.data.paymentMethod
+        `POST /api/payment-intents/${id}/confirm`,
+        parsed.data,
+        async () => {
+            const paymentIntent = await confirmPayment(id, merchant.id, parsed.data, 'merchant_api', origin);
+            return { statusCode: 200, body: paymentIntent };
+        }
     );
-
-    return Response.json(paymentIntent);
 });

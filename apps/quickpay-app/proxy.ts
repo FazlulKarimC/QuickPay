@@ -1,23 +1,27 @@
-import { NextResponse } from "next/server";
-import type { NextRequest } from "next/server";
-import { getToken } from "next-auth/jwt";
+import { NextResponse } from 'next/server';
+import type { NextRequest } from 'next/server';
+import { getToken } from 'next-auth/jwt';
 
 export async function proxy(request: NextRequest) {
-    const token = await getToken({ req: request as any });
     const path = request.nextUrl.pathname;
 
-    // Protect /user/* routes - requires user role
-    if (path.startsWith("/user")) {
-        if (!token || token.role !== "user") {
-            return NextResponse.redirect(new URL("/login", request.url));
-        }
+    if (path === '/merchant/login') {
+        return NextResponse.redirect(new URL('/login', request.url));
+    }
+    if (path.startsWith('/merchant')) {
+        return NextResponse.redirect(new URL('/console', request.url));
+    }
+    if (path.startsWith('/user')) {
+        return NextResponse.redirect(new URL('/', request.url));
     }
 
-    // Protect /merchant/* routes - requires merchant role
-    // Exclude /merchant/login from protection
-    if (path.startsWith("/merchant") && !path.startsWith("/merchant/login")) {
-        if (!token || token.role !== "merchant") {
-            return NextResponse.redirect(new URL("/merchant/login", request.url));
+    if (path.startsWith('/console')) {
+        const secret =
+            process.env.NEXTAUTH_SECRET ||
+            (process.env.NODE_ENV !== 'production' ? 'dev_quickpay_nextauth_secret' : undefined);
+        const token = await getToken({ req: request as never, secret });
+        if (!token || token.role !== 'merchant') {
+            return NextResponse.redirect(new URL('/login', request.url));
         }
     }
 
@@ -25,8 +29,5 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-    matcher: [
-        "/user/:path*",
-        "/merchant/:path*",
-    ]
+    matcher: ['/console/:path*', '/merchant/:path*', '/user/:path*'],
 };

@@ -1,246 +1,236 @@
-"use client";
+'use client';
 
-import Link from "next/link";
-import { CreditCard, Wallet, Send, Zap, Code, Rocket } from "lucide-react";
-import { AnimatedPaymentCard } from "@/components/shared/AnimatedPaymentCard";
-import { FeatureCard } from "@/components/shared/FeatureCard";
-import { TechBadge } from "@/components/shared/TechBadge";
-import { StatsCounter } from "@/components/shared/StatsCounter";
+import { useState } from 'react';
+import Link from 'next/link';
+import { signIn } from 'next-auth/react';
+import { useRouter } from 'next/navigation';
+import { ArrowRight, Check, Copy, Terminal } from 'lucide-react';
+import { LiveFlowShowcase } from '@/components/landing/LiveFlowShowcase';
+import { Button } from '@/components/ui/button';
+
+const CURL_EXAMPLE = `curl -X POST http://localhost:3000/api/payment-intents \\
+  -H "X-API-Key: qp_test_demo_key_quickpay_2026" \\
+  -H "Idempotency-Key: order_4081_attempt_01" \\
+  -H "Content-Type: application/json" \\
+  -d '{"amount":150000,"currency":"INR","description":"Hardware Security Key"}'`;
+
+const GUARANTEES = [
+    {
+        code: '01',
+        title: 'Double-Entry Ledger',
+        detail: 'Every settled payment posts balanced DR/CR entries (2% fee split) inside one Postgres transaction. /api/reconcile proves zero-sum invariants.',
+    },
+    {
+        code: '02',
+        title: 'Atomic State Machine',
+        detail: 'Strict updateMany transitions prevent double-settlement, concurrent refund races, and invalid jumps between created, processing, succeeded, and refunded.',
+    },
+    {
+        code: '03',
+        title: 'HMAC-SHA256 Webhooks',
+        detail: 'Both inbound bank callbacks and outbound merchant deliveries are signed (t=...,v1=...), verified with timingSafeEqual, deduplicated, and replayable.',
+    },
+    {
+        code: '04',
+        title: 'Idempotency Keys',
+        detail: 'Scoped per (merchant, key, endpoint) with canonical JSON payload hashing. Exact retries replay cached responses; mismatched payloads return 409.',
+    },
+];
 
 export default function LandingPage() {
-    return (
-        <div className="min-h-screen bg-[rgb(var(--bg))]">
-            {/* Hero Section */}
-            <section className="relative overflow-hidden">
-                {/* Background gradient */}
-                <div className="absolute inset-0 bg-linear-to-br from-[rgb(var(--primary))]/10 via-transparent to-[rgb(var(--primary-dark))]/5 pointer-events-none" />
+    const router = useRouter();
+    const [demoLoading, setDemoLoading] = useState(false);
+    const [copied, setCopied] = useState(false);
 
-                <div className="container mx-auto px-4 max-w-7xl py-20 md:py-32 relative">
-                    <div className="grid lg:grid-cols-2 gap-12 items-center">
-                        {/* Left side - Text content */}
-                        <div className="space-y-8">
-                            {/* Fun badge */}
-                            <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-[rgb(var(--surface))] border border-[rgb(var(--border))]">
-                                <Rocket className="w-4 h-4 text-[rgb(var(--primary))]" />
-                                <span className="text-sm text-[rgb(var(--text-muted))]">
-                                    Personal Learning Project
-                                </span>
+    const openDemoSandbox = async () => {
+        setDemoLoading(true);
+        try {
+            const res = await signIn('merchant-credentials', {
+                email: 'demo@quickpay.dev',
+                password: 'password123',
+                redirect: false,
+            });
+            if (res?.ok) {
+                router.push('/console');
+            } else {
+                router.push('/login');
+            }
+        } catch {
+            router.push('/login');
+        } finally {
+            setDemoLoading(false);
+        }
+    };
+
+    const copyCurl = async () => {
+        try {
+            await navigator.clipboard.writeText(CURL_EXAMPLE);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 1500);
+        } catch {
+            // Clipboard unavailable
+        }
+    };
+
+    return (
+        <div className="min-h-screen bg-[#101214] text-[#ECEEF0] flex flex-col">
+            {/* Top Bar */}
+            <header className="sticky top-0 z-30 border-b border-[#2A2F34] bg-[#101214]/95 backdrop-blur-sm">
+                <div className="mx-auto flex h-12 max-w-6xl items-center justify-between px-4 sm:px-6">
+                    <div className="flex items-center gap-3">
+                        <Link href="/" className="flex items-center gap-2 font-semibold text-[14px] tracking-tight">
+                            <span className="inline-block h-2.5 w-2.5 rounded-[2px] bg-[#E0915F]" />
+                            <span>QuickPay</span>
+                        </Link>
+                        <span className="hidden sm:inline font-mono text-[11px] text-[#9BA3AB] border-l border-[#2A2F34] pl-3">
+                            gateway / ledger sandbox
+                        </span>
+                    </div>
+
+                    <nav className="flex items-center gap-2">
+                        <Link
+                            href="/checkout/pi_seed_05e5b9a5"
+                            className="hidden sm:inline-flex px-2.5 py-1 text-[13px] text-[#9BA3AB] hover:text-[#ECEEF0] qp-transition"
+                        >
+                            Checkout Demo
+                        </Link>
+                        <Link
+                            href="/login"
+                            className="px-2.5 py-1 text-[13px] text-[#9BA3AB] hover:text-[#ECEEF0] qp-transition"
+                        >
+                            Sign in
+                        </Link>
+                        <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={openDemoSandbox}
+                            disabled={demoLoading}
+                        >
+                            {demoLoading ? 'Opening…' : 'Open Demo Sandbox'}
+                        </Button>
+                    </nav>
+                </div>
+            </header>
+
+            <main className="flex-1">
+                {/* Hero */}
+                <section className="border-b border-[#2A2F34]">
+                    <div className="mx-auto max-w-6xl px-4 sm:px-6 py-12 md:py-16">
+                        <div className="max-w-3xl space-y-5">
+                            <div className="inline-flex items-center gap-2 rounded-[4px] border border-[#2A2F34] bg-[#171A1D] px-2.5 py-1 font-mono text-[11px] text-[#9BA3AB]">
+                                <span className="h-1.5 w-1.5 rounded-full bg-[#E0915F]" />
+                                Next.js 16 · Prisma · PostgreSQL · Double-Entry Ledger
                             </div>
 
-                            <h1 className="text-5xl md:text-7xl font-bold leading-tight">
-                                <span className="text-gradient">Payment Gateway</span>
-                                <br />
-                                <span className="text-[rgb(var(--text))]">for Developers</span>
+                            <h1 className="text-[32px] md:text-[42px] font-semibold leading-[1.12] tracking-[-0.02em] text-[#ECEEF0]">
+                                Payment gateway internals, built to verify correctness.
                             </h1>
 
-                            <p className="text-xl text-[rgb(var(--text-muted))] leading-relaxed">
-                                A full-stack educational payment platform built with Next.js, Prisma, and PostgreSQL.
-                                Features dual dashboards, P2P transfers, and a simulated bank processor. 🚀
+                            <p className="text-[15px] leading-[1.6] text-[#9BA3AB] max-w-2xl">
+                                A compact engineering sandbox implementing atomic PaymentIntent transitions,
+                                HMAC-SHA256 webhook verification, idempotency hashing, and an append-only
+                                double-entry ledger with live reconciliation.
                             </p>
 
-                            {/* CTA Buttons */}
-                            <div className="flex flex-wrap gap-4">
-                                <Link
-                                    href="/login"
-                                    className="inline-flex items-center gap-2 px-8 py-4 rounded-lg bg-linear-to-r from-[rgb(var(--primary))] to-[rgb(var(--primary-dark))] text-white font-semibold hover:shadow-[0_0_30px_rgba(99,102,241,0.4)] hover:-translate-y-1 transition-all duration-300"
+                            <div className="flex flex-wrap items-center gap-3 pt-1">
+                                <Button
+                                    variant="primary"
+                                    size="lg"
+                                    onClick={openDemoSandbox}
+                                    disabled={demoLoading}
                                 >
-                                    <Wallet className="w-5 h-5" />
-                                    User Dashboard
-                                </Link>
-
-                                <Link
-                                    href="/merchant/login"
-                                    className="inline-flex items-center gap-2 px-8 py-4 rounded-lg bg-transparent border-2 border-[rgb(var(--primary))] text-[rgb(var(--primary))] font-semibold hover:bg-[rgb(var(--primary))]/10 hover:-translate-y-1 transition-all duration-300"
-                                >
-                                    <Code className="w-5 h-5" />
-                                    Merchant Portal
-                                </Link>
-                            </div>
-
-                            {/* Quick Stats */}
-                            <div className="grid grid-cols-3 gap-6 pt-8">
-                                <StatsCounter label="API Endpoints" value={15} suffix="+" />
-                                <StatsCounter label="Avg Response" value={120} suffix="ms" />
-                                <StatsCounter label="Success Rate" value={98} suffix="%" />
+                                    {demoLoading ? 'Signing in…' : 'Launch Demo Console'}
+                                    <ArrowRight className="w-4 h-4" />
+                                </Button>
+                                <Button variant="secondary" size="lg" asChild>
+                                    <Link href="/checkout/pi_seed_05e5b9a5">
+                                        Try Hosted Checkout
+                                    </Link>
+                                </Button>
+                                <span className="font-mono text-[11px] text-[#9BA3AB]">
+                                    demo@quickpay.dev / password123
+                                </span>
                             </div>
                         </div>
 
-                        {/* Right side - Animated card */}
-                        <div className="flex justify-center lg:justify-end">
-                            <AnimatedPaymentCard />
+                        {/* Interactive Signature Flow Showcase */}
+                        <div className="mt-10">
+                            <LiveFlowShowcase />
                         </div>
                     </div>
-                </div>
+                </section>
 
-                {/* Decorative elements */}
-                <div className="absolute top-20 right-10 w-72 h-72 bg-[rgb(var(--primary))] opacity-10 rounded-full blur-3xl animate-pulse pointer-events-none" />
-                <div className="absolute bottom-20 left-10 w-96 h-96 bg-[rgb(var(--primary-light))] opacity-5 rounded-full blur-3xl animate-pulse delay-1000 pointer-events-none" />
-            </section>
-
-            {/* Features Section */}
-            <section className="py-20 relative">
-                <div className="container mx-auto px-4 max-w-7xl">
-                    <div className="text-center mb-16">
-                        <h2 className="text-4xl font-bold text-[rgb(var(--text))] mb-4">
-                            What&apos;s Inside? 🎁
-                        </h2>
-                        <p className="text-[rgb(var(--text-muted))] text-lg">
-                            Everything you need to understand modern payment systems
-                        </p>
+                {/* Guarantees Grid separated by 1px rules */}
+                <section className="border-b border-[#2A2F34]">
+                    <div className="mx-auto max-w-6xl grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 divide-y md:divide-y-0 md:divide-x divide-[#2A2F34]">
+                        {GUARANTEES.map((item) => (
+                            <div key={item.code} className="p-6 space-y-2">
+                                <span className="font-mono text-[11px] text-[#E0915F]">{item.code}</span>
+                                <h2 className="text-[14px] font-medium text-[#ECEEF0]">{item.title}</h2>
+                                <p className="text-[13px] leading-[1.55] text-[#9BA3AB]">{item.detail}</p>
+                            </div>
+                        ))}
                     </div>
+                </section>
 
-                    <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-8">
-                        <FeatureCard
-                            icon={CreditCard}
-                            title="Payment Processing"
-                            description="Create, confirm, cancel, and refund payment intents with a Stripe-inspired API. Includes webhook callbacks and idempotency keys."
-                        />
-                        <FeatureCard
-                            icon={Wallet}
-                            title="User Wallets"
-                            description="Full wallet system with balance tracking, transaction history, and simulated bank transfers. Add money, check balance, view history."
-                            gradient="bg-linear-to-br from-[rgb(var(--success))] to-emerald-600"
-                        />
-                        <FeatureCard
-                            icon={Send}
-                            title="P2P Transfers"
-                            description="Send money to other users instantly with phone number lookup. Real-time balance updates and transaction tracking."
-                            gradient="bg-linear-to-br from-[rgb(var(--info))] to-blue-600"
-                        />
-                        <FeatureCard
-                            icon={Zap}
-                            title="Rate Limiting"
-                            description="Production-ready rate limiting on all API endpoints. Configurable windows and request limits per user/IP."
-                            gradient="bg-linear-to-br from-[rgb(var(--warning))] to-orange-600"
-                        />
-                        <FeatureCard
-                            icon={Code}
-                            title="Dual Auth System"
-                            description="Separate authentication flows for users (phone login) and merchants (API keys + dashboard access). Built with NextAuth."
-                            gradient="bg-linear-to-br from-purple-500 to-purple-700"
-                        />
-                        <FeatureCard
-                            icon={Rocket}
-                            title="Type-Safe & Modern"
-                            description="Built with TypeScript, Prisma ORM, and Next.js 16 App Router. Fully typed API responses and database queries."
-                            gradient="bg-linear-to-br from-pink-500 to-rose-600"
-                        />
-                    </div>
-                </div>
-            </section>
-
-            {/* Tech Stack Section */}
-            <section className="py-20 bg-[rgb(var(--surface))]/30">
-                <div className="container mx-auto px-4 max-w-7xl">
-                    <div className="text-center mb-12">
-                        <h2 className="text-4xl font-bold text-[rgb(var(--text))] mb-4">Built With ⚡</h2>
-                        <p className="text-[rgb(var(--text-muted))]">Modern tech stack for learning and production</p>
-                    </div>
-
-                    <div className="flex flex-wrap justify-center gap-4">
-                        <TechBadge name="Next.js 16" icon="⚛️" />
-                        <TechBadge name="TypeScript" icon="📘" />
-                        <TechBadge name="Prisma" icon="🔷" />
-                        <TechBadge name="PostgreSQL" icon="🐘" />
-                        <TechBadge name="NextAuth" icon="🔐" />
-                        <TechBadge name="Tailwind CSS" icon="🎨" />
-                        <TechBadge name="Turborepo" icon="⚡" />
-                        <TechBadge name="shadcn/ui" icon="✨" />
-                    </div>
-                </div>
-            </section>
-
-            {/* Quick Start Section */}
-            <section className="py-20">
-                <div className="container mx-auto px-4 max-w-7xl">
-                    <div className="max-w-4xl mx-auto">
-                        <div className="text-center mb-12">
-                            <h2 className="text-4xl font-bold text-[rgb(var(--text))] mb-4">
-                                Try It Out 🎮
+                {/* API Snippet */}
+                <section className="mx-auto max-w-6xl px-4 sm:px-6 py-12">
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                        <div className="lg:col-span-4 space-y-2">
+                            <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider text-[#9BA3AB]">
+                                <Terminal className="w-3.5 h-3.5" />
+                                Quickstart API
+                            </div>
+                            <h2 className="text-[18px] font-medium text-[#ECEEF0]">
+                                Test idempotency and webhooks directly
                             </h2>
-                            <p className="text-[rgb(var(--text-muted))]">
-                                Login with test credentials and explore the platform
+                            <p className="text-[13px] leading-[1.55] text-[#9BA3AB]">
+                                Replay the exact same <code className="font-mono text-[#ECEEF0]">Idempotency-Key</code>{' '}
+                                to inspect <code className="font-mono text-[#ECEEF0]">Idempotency-Replayed: true</code>,
+                                or change the amount to trigger <code className="font-mono text-[#ECEEF0]">409 Conflict</code>.
                             </p>
                         </div>
 
-                        <div className="glass-card p-8 rounded-2xl border border-[rgb(var(--border))]">
-                            <div className="grid md:grid-cols-2 gap-8">
-                                {/* User credentials */}
-                                <div>
-                                    <h3 className="text-xl font-bold text-[rgb(var(--text))] mb-4 flex items-center gap-2">
-                                        <Wallet className="w-5 h-5 text-[rgb(var(--primary))]" />
-                                        User Account
-                                    </h3>
-                                    <div className="space-y-2 font-mono text-sm">
-                                        <div className="flex justify-between items-center py-2 border-b border-[rgb(var(--border))]">
-                                            <span className="text-[rgb(var(--text-muted))]">Phone:</span>
-                                            <span className="text-[rgb(var(--text-secondary))]">1111111111</span>
-                                        </div>
-                                        <div className="flex justify-between items-center py-2">
-                                            <span className="text-[rgb(var(--text-muted))]">Password:</span>
-                                            <span className="text-[rgb(var(--text-secondary))]">password</span>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {/* Merchant credentials */}
-                                <div>
-                                    <h3 className="text-xl font-bold text-[rgb(var(--text))] mb-4 flex items-center gap-2">
-                                        <Code className="w-5 h-5 text-[rgb(var(--primary))]" />
-                                        Merchant Account
-                                    </h3>
-                                    <div className="space-y-2 font-mono text-sm">
-                                        <div className="flex justify-between items-center py-2 border-b border-[rgb(var(--border))]">
-                                            <span className="text-[rgb(var(--text-muted))]">Phone:</span>
-                                            <span className="text-[rgb(var(--text-secondary))]">3333333333</span>
-                                        </div>
-                                        <div className="flex justify-between items-center py-2">
-                                            <span className="text-[rgb(var(--text-muted))]">Password:</span>
-                                            <span className="text-[rgb(var(--text-secondary))]">password</span>
-                                        </div>
-                                    </div>
-                                </div>
+                        <div className="lg:col-span-8 rounded-[6px] border border-[#2A2F34] bg-[#171A1D] overflow-hidden">
+                            <div className="flex items-center justify-between border-b border-[#2A2F34] px-3 py-2">
+                                <span className="font-mono text-[11px] text-[#9BA3AB]">POST /api/payment-intents</span>
+                                <Button variant="ghost" size="sm" onClick={copyCurl} className="h-6 px-2 text-[11px]">
+                                    {copied ? (
+                                        <>
+                                            <Check className="w-3 h-3 text-[#E0915F]" />
+                                            Copied
+                                        </>
+                                    ) : (
+                                        <>
+                                            <Copy className="w-3 h-3" />
+                                            Copy
+                                        </>
+                                    )}
+                                </Button>
                             </div>
-
-                            <div className="mt-8 pt-8 border-t border-[rgb(var(--border))]">
-                                <p className="text-center text-[rgb(var(--text-muted))] text-sm mb-4">
-                                    👆 Click the buttons above to get started!
-                                </p>
-                            </div>
+                            <pre className="p-4 overflow-x-auto font-mono text-[12px] leading-[1.6] text-[#ECEEF0]">
+                                <code>{CURL_EXAMPLE}</code>
+                            </pre>
                         </div>
                     </div>
-                </div>
-            </section>
+                </section>
+            </main>
 
-            {/* Footer */}
-            <footer className="py-12 border-t border-[rgb(var(--border))]">
-                <div className="container mx-auto px-4 max-w-7xl">
-                    <div className="text-center space-y-4">
-                        <div className="flex justify-center gap-6 text-[rgb(var(--text-muted))]">
-                            <a
-                                href="https://github.com/FazlulKarimC/QuickPay"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="hover:text-[rgb(var(--primary))] transition-colors"
-                            >
-                                GitHub
-                            </a>
-                            <a
-                                href="/api/health"
-                                target="_blank"
-                                className="hover:text-[rgb(var(--primary))] transition-colors"
-                            >
-                                API Health
-                            </a>
-                        </div>
-
-                        <p className="text-[rgb(var(--text-muted))] text-sm">
-                            Made with 💙 as a learning project • QuickPay © 2026
-                        </p>
-
-                        <p className="text-[rgb(var(--text-disabled))] text-xs">
-                            ⚠️ Educational purposes only • Not for production use
-                        </p>
+            <footer className="border-t border-[#2A2F34] py-6">
+                <div className="mx-auto max-w-6xl px-4 sm:px-6 flex flex-wrap items-center justify-between gap-4 text-[12px] text-[#9BA3AB]">
+                    <span className="font-mono">QuickPay Sandbox · Educational payment system</span>
+                    <div className="flex items-center gap-4 font-mono">
+                        <a href="/api/health" className="hover:text-[#ECEEF0] qp-transition">
+                            /api/health
+                        </a>
+                        <a
+                            href="https://github.com/FazlulKarimC/QuickPay"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="hover:text-[#ECEEF0] qp-transition"
+                        >
+                            github
+                        </a>
                     </div>
                 </div>
             </footer>

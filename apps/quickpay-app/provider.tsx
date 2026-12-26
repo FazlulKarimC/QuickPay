@@ -1,11 +1,12 @@
-"use client"
-import { RecoilRoot } from "recoil";
-import { SessionProvider } from "next-auth/react";
+'use client';
+
+import { SessionProvider } from 'next-auth/react';
+import { MotionConfig } from 'motion/react';
 
 export const Providers = ({ children }: { children: React.ReactNode }) => {
-    return <RecoilRoot>
+    return (
         <SessionProvider>
-            {children}
+            <MotionConfig reducedMotion="user">{children}</MotionConfig>
         </SessionProvider>
-    </RecoilRoot>
-}
+    );
+};
