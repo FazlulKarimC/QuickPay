@@ -59,7 +59,7 @@ async function main() {
     data: {
       email: 'demo@quickpay.dev',
       password: passwordHash,
-      name: 'Acme Sandbox',
+      name: 'QuickPay Demo Merchant',
       apiKeyPrefix: DEMO_API_KEY.slice(0, 12),
       apiKeyHash: sha256(DEMO_API_KEY),
       webhookUrl,
@@ -250,7 +250,7 @@ async function main() {
     id: 'pi_seed_01a9f2c1',
     amount: 249900, // ₹2,499.00
     method: 'card',
-    description: 'Acme Cloud Pro — Annual',
+    description: 'Cloud Pro — Annual',
     customerRef: '4242 •••• 4242',
     bankRef: 'BNK-7F2A91C0',
     minsAgo: 185,

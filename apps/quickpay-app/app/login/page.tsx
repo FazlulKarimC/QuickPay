@@ -139,7 +139,7 @@ export default function LoginPage() {
                                     id="name"
                                     value={name}
                                     onChange={(e) => setName(e.target.value)}
-                                    placeholder="Acme Corp"
+                                    placeholder="QuickPay Demo Store"
                                     required
                                 />
                             </div>
